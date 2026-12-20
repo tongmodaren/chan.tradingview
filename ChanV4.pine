@@ -1,0 +1,333 @@
+//@version=6
+indicator("缠论 V4 · 结构与转折", overlay=true, max_bars_back=100, max_lines_count=500, max_labels_count=300, max_boxes_count=150)
+mode = input.string("老笔", "成笔方式", options=["老笔","新笔"], group="结构", tooltip="老笔要求合并后序号差至少 4。新笔至少 3，且中间至少有 3 根原始 K 线。")
+strict = input.bool(true, "严格检查两端分型范围", group="结构")
+drawBi = input.bool(true, "笔", group="图层")
+bc = input.color(#8A9CAF, "笔颜色", group="图层")
+marks = input.bool(false, "顶底文字", group="图层")
+pullback = input.float(32.0, "主线段反向幅度下限 %", minval=0, maxval=100, step=1, group="结构", tooltip="候选端点与起点至少隔三笔，再等至少三笔反转。按反向幅度占原段幅度的比例过滤，数值越高通常越少分段。最近实线可延伸。")/100
+strictOne = input.bool(false, "一类点须突破前两个同向笔端", group="转折", tooltip="关闭可恢复原一类点筛选。二类点跟随一类点。")
+segments = input.bool(true, "线段", group="图层")
+sc = input.color(#428DF5, "线段颜色", group="图层")
+pending = input.bool(true, "虚线预览", group="图层")
+zones = input.bool(true, "笔中枢", group="图层")
+quietZones = input.bool(true, "趋势回调框延后显示", group="图层", tooltip="若首尾两笔同向推进，且都覆盖整段中间笔，等待下一根固定笔再次进入该区间后再画框。只改变显示，原中枢提醒、三类点和统计仍按三笔规则。")
+zc = input.color(#E7A219, "中枢颜色", group="图层")
+fade = input.int(89, "填充透明度", minval=0, maxval=100, group="图层")
+prices = input.bool(true, "线段端点价格", group="标注")
+showTime = input.bool(false, "在确认当根显示圆点", group="标注", tooltip="实线回画至极值。圆点显示算法何时确认线段，最近实线端点可延伸，虚线随新数据变化。")
+
+showSig = input.bool(true, "转折点与失效", group="转折")
+ratio = input.float(1.0, "背驰面积比上限", minval=0.1, maxval=1.0, step=0.05, group="转折")
+bufferPct = input.float(0.1, "收盘失效缓冲 %", minval=0, step=0.05, group="转折") / 100
+windowBars = input.int(48, "失效跟踪根数", minval=1, maxval=500, group="转折")
+placement = input.string("极值位置", "转折标签位置", options=["极值位置","确认位置"], group="转折", tooltip="确认位置把标签放在算法实际获知信号的 K 线上。两种模式的统计均从确认后的下一根开盘算起。")
+keepLost = input.bool(true, "保留失效标记", group="转折")
+clockZone = input.string("Asia/Shanghai", "提示时间", options=["Asia/Shanghai","Etc/UTC","America/New_York"], group="标注")
+sampleKind = input.int(0, "统计类别（0 全部，1/2/3 单类）", minval=0, maxval=3, group="转折")
+float gapPrice = math.max(2*syminfo.mintick,nz(ta.atr(14),high-low)*0.55)
+stats = input.bool(true, "右下角方向统计", group="转折")
+[mac, avg, hist] = ta.macd(close, 12, 26, 9)
+float pos = ta.cum(math.max(nz(hist),0))
+float neg = ta.cum(math.max(-nz(hist),0))
+type Event
+    int born
+    int dir
+    float level
+    label tag
+    string txt
+    string detail
+var array<Event> active = array.new<Event>()
+var int firstIndex = -10
+var int firstDir = 0
+var float firstPrice = na
+int signal = 0
+int kind = 0
+bool failed = false
+var float ceiling = na
+var float floorZ = na
+bool diverged = false
+
+type BarGroup
+    float h
+    float l
+    int ht
+    int lt
+    int firstBar
+    int lastBar
+    float hp
+    float hn
+    float lp
+    float ln
+type Pivot
+    int side
+    float p
+    int t
+    int n
+    float edge
+    float plus
+    float minus
+    int firstBar
+    int lastBar
+
+var array<BarGroup> bars = array.new<BarGroup>()
+var array<Pivot> pts = array.new<Pivot>()
+var int trend = 1
+var int seq = 0
+var line leg = na
+var label tip = na
+var box zone = na
+var int coreStart = na
+var bool waitingForTest = false
+var int used = -1
+var Pivot anchor = na
+var line swing = na
+var label swingPrice = na
+var int anchorIndex = 0
+var int candidateIndex = -1
+var int count = 0
+var line preview = na
+var line returnLeg = na
+var Pivot reversePt = na
+var Pivot candidate = na
+bool newSeg = false
+bool newZone = false
+
+// Only act on closed bars. Finalize a fractal after its right group closes.
+if barstate.isconfirmed
+    BarGroup fresh = BarGroup.new(high, low, time, time, bar_index, bar_index, pos, neg, pos, neg)
+    if bars.size() == 0
+        bars.push(fresh)
+    else
+        BarGroup tail = bars.last()
+        bool inside = (high <= tail.h and low >= tail.l) or (high >= tail.h and low <= tail.l)
+        if inside
+            tail.lastBar := bar_index
+            if trend == 1 ? high >= tail.h : high <= tail.h
+                tail.h := high
+                tail.ht := time
+                tail.hp := pos
+                tail.hn := neg
+            if trend == 1 ? low >= tail.l : low <= tail.l
+                tail.l := low
+                tail.lt := time
+                tail.ln := neg
+                tail.lp := pos
+        else
+            trend := high > tail.h ? 1 : -1
+            seq += 1
+            bars.push(fresh)
+            if bars.size() == 4
+                BarGroup a = bars.shift()
+                BarGroup b = bars.get(0)
+                BarGroup c = bars.get(1)
+                bool top = b.h > math.max(a.h,c.h) and b.l > math.max(a.l,c.l)
+                bool bot = b.l < math.min(a.l,c.l) and b.h < math.min(a.h,c.h)
+                if top or bot
+                    float edge = top ? math.min(a.l,b.l,c.l) : math.max(a.h,b.h,c.h)
+                    Pivot q = Pivot.new(top ? 1 : -1, top ? b.h : b.l, top ? b.ht : b.lt, seq-2, edge, top ? b.hp : b.lp, top ? b.hn : b.ln, b.firstBar, b.lastBar)
+                    bool changed = false
+                    if pts.size() == 0
+                        pts.push(q)
+                        changed := true
+                    else
+                        Pivot prev = pts.last()
+                        if q.side == prev.side
+                            if (q.p-prev.p)*q.side >= 0
+                                pts.set(pts.size()-1,q)
+                                if not na(leg)
+                                    line.set_xy2(leg,q.t,q.p)
+                                if marks
+                                    label.delete(tip)
+                                changed := true
+                        else
+                            bool valid = strict ? (top ? q.p > prev.edge and prev.p < q.edge : q.p < prev.edge and prev.p > q.edge) : (q.p-prev.p)*q.side > 0
+                            bool spaced = mode == "老笔" ? q.n-prev.n >= 4 : q.n-prev.n >= 3 and q.firstBar-prev.lastBar >= 4
+                            if spaced and valid
+                                if drawBi
+                                    if not na(leg)
+                                        line.set_style(leg,line.style_solid)
+                                    leg := line.new(prev.t,prev.p,q.t,q.p,xloc=xloc.bar_time,color=bc,width=1,style=line.style_dotted)
+                                pts.push(q)
+                                if pts.size() > 7
+                                    pts.shift()
+                                changed := true
+                                count += 1
+                                int ix = count-1
+                                if ix == 0
+                                    anchor := prev
+                                else
+                                    if na(candidate) and prev.side == anchor.side and (prev.p-anchor.p)*prev.side > 0
+                                        anchor := prev
+                                        anchorIndex := ix
+                                        if not na(swing)
+                                            line.set_xy2(swing,prev.t,prev.p)
+                                        if not na(swingPrice)
+                                            label.set_xy(swingPrice,prev.t,prev.p)
+                                            label.set_text(swingPrice,str.tostring(prev.p,format.mintick)+"  ")
+                                            label.set_tooltip(swingPrice,"延伸确认 " + str.format_time(time_close,"MM-dd HH:mm",clockZone))
+                                    if ix-anchorIndex >= 3 and prev.side != anchor.side and (prev.p-anchor.p)*prev.side > 0 and (na(candidate) or (prev.p-candidate.p)*prev.side > 0)
+                                        candidate := prev
+                                        candidateIndex := ix
+                                        reversePt := na
+                                    if not na(candidate) and prev.side == anchor.side and (na(reversePt) or (prev.p-reversePt.p)*prev.side > 0)
+                                        reversePt := prev
+                                    if not na(candidate) and ix-candidateIndex >= 3 and prev.side == anchor.side
+                                        float lengthP = (candidate.p-anchor.p)*candidate.side
+                                        float depth = (candidate.p-prev.p)*candidate.side
+                                        Pivot earlier = pts.get(pts.size()-4)
+                                        bool breaks = (prev.p-earlier.p)*prev.side > 0 or depth > lengthP
+                                        if lengthP > 0 and depth > 0 and depth >= lengthP*pullback and breaks
+                                            if segments
+                                                swing := line.new(anchor.t,anchor.p,candidate.t,candidate.p,xloc=xloc.bar_time,color=sc,width=3)
+                                                if prices
+                                                    swingPrice := label.new(candidate.t,candidate.p,str.tostring(candidate.p,format.mintick)+"  ",xloc=xloc.bar_time,style=label.style_label_right,color=color.new(sc,82),textcolor=chart.fg_color,size=size.small,tooltip="确认收盘 "+str.format_time(time_close,"MM-dd HH:mm",clockZone)+" · "+clockZone)
+                                            anchor := candidate
+                                            anchorIndex := candidateIndex
+                                            candidate := prev
+                                            candidateIndex := ix
+                                            reversePt := na
+                                            newSeg := true
+                                // Freeze the core and extend only while the next fixed stroke overlaps.
+                                if pts.size() >= 5
+                                    int j = pts.size()-5
+                                    Pivot u = pts.get(j)
+                                    Pivot v = pts.get(j+1)
+                                    Pivot x = pts.get(j+2)
+                                    Pivot y = pts.get(j+3)
+                                    float hi = math.min(math.max(u.p,v.p),math.max(v.p,x.p),math.max(x.p,y.p))
+                                    float lo = math.max(math.min(u.p,v.p),math.min(v.p,x.p),math.min(x.p,y.p))
+                                    int side = -y.side
+                                    float oldPower = side == 1 ? v.minus-u.minus : v.plus-u.plus
+                                    float power = side == 1 ? y.minus-x.minus : y.plus-x.plus
+                                    diverged := (v.p-y.p)*side > 0 and power > 0 and power < oldPower*ratio and (not strictOne or (pts.size() >= 7 and (pts.get(1).p-y.p)*side > 0))
+                                    bool isSecond = firstDir == side and count-1 == firstIndex+2 and (y.p-firstPrice)*side > 0
+                                    bool third = not na(ceiling) and (side == 1 ? y.p > ceiling and v.p <= ceiling : y.p < floorZ and v.p >= floorZ)
+                                    float threshold = third ? (side == 1 ? ceiling : floorZ) : isSecond ? firstPrice : y.p
+                                    bool fromHidden = third and waitingForTest
+                                    if not na(ceiling)
+                                        if math.min(x.p,y.p) > ceiling or math.max(x.p,y.p) < floorZ
+                                            ceiling := na
+                                            floorZ := na
+                                            waitingForTest := false
+                                        else
+                                            if zones
+                                                if waitingForTest
+                                                    zone := box.new(coreStart,ceiling,y.t,floorZ,xloc=xloc.bar_time,border_color=zc,bgcolor=color.new(zc,fade))
+                                                else
+                                                    box.set_right(zone,y.t)
+                                            waitingForTest := false
+                                            used := y.n
+                                    if na(ceiling) and u.n >= used and hi > lo
+                                        ceiling := hi
+                                        floorZ := lo
+                                        coreStart := u.t
+                                        waitingForTest := quietZones and (v.p > u.p ? u.p < x.p and y.p > v.p : u.p > x.p and y.p < v.p)
+                                        if zones and not waitingForTest
+                                            zone := box.new(u.t,hi,y.t,lo,xloc=xloc.bar_time,border_color=zc,bgcolor=color.new(zc,fade))
+                                        used := y.n
+                                        newZone := true
+                                    kind := third ? 3 : isSecond ? 2 : diverged ? 1 : 0
+                                    if kind > 0
+                                        signal := side
+                                        if kind == 1
+                                            firstIndex := count-1
+                                            firstPrice := y.p
+                                            firstDir := side
+                                        string code = (side == 1 ? "U" : "D") + str.tostring(kind)
+                                        string reason = third ? "离开中枢后首笔回试未进入核心" : isSecond ? "一类点后首次回试未破前极值" : "同向笔创新极值，MACD 同向柱面积缩小"
+                                        string info = code + " · " + reason + (fromHidden ? "\n依据为未显示的三笔重叠区" : "") + "\n时区 " + clockZone + "\n极值 " + str.format_time(y.t,"MM-dd HH:mm",clockZone) + "  " + str.tostring(y.p,format.mintick) + "\n确认收盘 " + str.format_time(time_close,"MM-dd HH:mm",clockZone) + "\n失效收盘界限 " + str.tostring(threshold-side*math.abs(threshold)*bufferPct,format.mintick) + "\n跟踪 " + str.tostring(windowBars) + " 根"
+                                        label tag = na
+                                        if showSig
+                                            bool atClose = placement == "确认位置"
+                                            float tagPrice = (atClose ? (side == 1 ? low : high) : y.p)-side*gapPrice
+                                            tag := label.new(atClose ? time : y.t,tagPrice,code,xloc=xloc.bar_time,style=side == 1 ? label.style_label_up : label.style_label_down,color=side == 1 ? #008D78 : #D63650,textcolor=color.white,size=size.small,tooltip=info)
+                                        active.push(Event.new(bar_index,side,threshold,tag,code,info))
+                    if changed and marks
+                        tip := label.new(q.t,q.p,top ? "顶" : "底",xloc=xloc.bar_time,style=top ? label.style_label_down : label.style_label_up,color=color.new(bc,90),textcolor=bc,size=size.small)
+
+if barstate.islast and segments and pending and not na(anchor)
+    line.delete(preview)
+    line.delete(returnLeg)
+    Pivot lastPt = pts.last()
+    Pivot endPt = candidate
+    if na(endPt) and pts.size() >= 2
+        Pivot recent = pts.get(pts.size()-2)
+        if recent.side != anchor.side and recent.t > anchor.t
+            endPt := recent
+    if lastPt.side != anchor.side and (na(endPt) or (lastPt.p-endPt.p)*lastPt.side >= 0)
+        endPt := lastPt
+    if not na(endPt) and (endPt.p-anchor.p)*endPt.side > 0
+        preview := line.new(anchor.t,anchor.p,endPt.t,endPt.p,xloc=xloc.bar_time,color=sc,width=3,style=line.style_dashed)
+        Pivot retracePt = reversePt
+        if lastPt.side == anchor.side and (na(retracePt) or (lastPt.p-retracePt.p)*lastPt.side > 0)
+            retracePt := lastPt
+        if not na(retracePt) and retracePt.t > endPt.t and (retracePt.p-endPt.p)*retracePt.side > 0
+            returnLeg := line.new(endPt.t,endPt.p,retracePt.t,retracePt.p,xloc=xloc.bar_time,color=color.new(sc,25),width=2,style=line.style_dashed)
+
+plotshape(showTime and (newSeg or signal != 0), title="结构确认时间", style=shape.circle, location=location.abovebar, color=sc, size=size.tiny)
+alertcondition(newSeg, "线段确认", "{{ticker}} {{interval}} 新线段已确认")
+alertcondition(newZone, "笔中枢形成", "{{ticker}} {{interval}} 新笔中枢已形成")
+
+if barstate.isconfirmed and active.size() > 0
+    for k = active.size()-1 to 0
+        Event ev = active.get(k)
+        bool lost = (close-ev.level)*ev.dir < -math.abs(ev.level)*bufferPct
+        if lost or bar_index-ev.born >= windowBars
+            if lost
+                failed := true
+                if showSig and keepLost
+                    label.set_text(ev.tag, ev.txt+"·失")
+                    label.set_color(ev.tag,color.new(ev.dir == 1 ? #008D78 : #D63650,68))
+                    label.set_tooltip(ev.tag,ev.detail+"\n失效收盘 "+str.format_time(time_close,"MM-dd HH:mm",clockZone))
+                else if showSig
+                    label.delete(ev.tag)
+            active.remove(k)
+
+alertcondition(signal == 1, "U 向上转折", "{{ticker}} {{interval}} 向上结构确认")
+alertcondition(signal == -1, "D 向下转折", "{{ticker}} {{interval}} 向下结构确认")
+alertcondition(failed, "转折失效", "{{ticker}} {{interval}} 转折条件失效")
+var table panel = table.new(position.bottom_right,4,4,bgcolor=color.new(#102238,10))
+var array<int> totals = array.new_int(3,0)
+var array<int> hits = array.new_int(3,0)
+var array<float> sums = array.new_float(3,0.0)
+if stats
+    for row = 0 to 2
+        int n = row == 0 ? 5 : row == 1 ? 10 : 20
+        if barstate.isconfirmed and nz(signal[n]) != 0 and (sampleKind == 0 or kind[n] == sampleKind) and open[n-1] > 0
+            float ret = (close/open[n-1]-1)*signal[n]*100
+            totals.set(row,totals.get(row)+1)
+            hits.set(row,hits.get(row)+(ret > 0 ? 1 : 0))
+            sums.set(row,sums.get(row)+ret)
+        if barstate.islast
+            int num = totals.get(row)
+            table.cell(panel,0,row+1,str.tostring(n)+" 根",text_color=color.white,text_size=size.small)
+            table.cell(panel,1,row+1,str.tostring(num),text_color=color.white,text_size=size.small)
+            table.cell(panel,2,row+1,num > 0 ? str.tostring(100.0*hits.get(row)/num,"#.0")+"%" : "—",text_color=color.white,text_size=size.small)
+            table.cell(panel,3,row+1,num > 0 ? str.tostring(sums.get(row)/num,"#.00")+"%" : "—",text_color=color.white,text_size=size.small)
+    if barstate.islast
+        for col = 0 to 3
+            table.cell(panel,col,0,col == 0 ? (sampleKind == 0 ? "全部" : str.tostring(sampleKind)+" 类") : col == 1 ? "样本" : col == 2 ? "同向率" : "方向均值",text_color=#99C5FF,text_size=size.small)
+
+// chan.py
+// MIT License
+// 
+// Copyright (c) 2022 Memos
+// 
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// 
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// 
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
